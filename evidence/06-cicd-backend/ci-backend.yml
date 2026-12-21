@@ -1,0 +1,254 @@
+# IOTBTECH 2026 Capstone — backend CI
+#
+# Runs on every PR and on the long-lived branches. Spins up a real Postgres so
+# Prisma migrations are verified, not just the TypeScript build.
+#
+# NOTE: this cannot be a *required* check. Required status checks are part of
+# branch protection, which is not enforced on private repos in a GitHub Free
+# organisation (see 02_REPO_SETUP.md Step 8). The red X still appears on the
+# PR — so the rule is held by reviewers: DO NOT MERGE A RED PR.
+
+
+name: CI/CD (backend)
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+  push:
+    branches: [dev, staging, main]
+
+concurrency:
+  group: ci-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ci_test
+      NODE_ENV: development
+      PORT: "4000"
+      CORS_ORIGIN: http://localhost:3000
+      AUTH_SECRET: ci-only-placeholder-secret-at-least-32-chars
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Apply migrations
+        run: npx prisma migrate deploy
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+  deploy:
+    name: Build and deploy backend
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Diagnose GitHub OIDC subject
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          response="$(curl -sS \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")"
+
+          token="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])' <<< "$response")"
+
+          OIDC_TOKEN="$token" python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          payload = os.environ["OIDC_TOKEN"].split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+
+          for key in (
+              "sub",
+              "aud",
+              "repository",
+              "repository_id",
+              "repository_owner",
+              "repository_owner_id",
+              "ref",
+              "event_name"
+          ):
+              print(f"{key}: {claims.get(key)}")
+          PY
+
+      - name: Configure AWS credentials
+
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:staging
+            ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+
+
+      - name: Deploy backend through AWS Systems Manager
+        env:
+          INSTANCE_ID: "${{ vars.EC2_INSTANCE_ID }}"
+        run: |
+          python3 - <<'PY'
+          import json
+
+          commands = [
+              "set -euo pipefail",
+              """flock -w 180 /tmp/artiqora-deploy.lock bash -c '
+          set -euo pipefail
+          cd /home/ec2-user/artiqora-staging
+
+          IMAGE=${{ vars.ECR_REGISTRY }}/artiqora-backend
+
+          echo "Authenticating EC2 with Amazon ECR..."
+          aws ecr get-login-password --region us-east-1 \
+            | docker login \
+                --username AWS \
+                --password-stdin ${{ vars.ECR_REGISTRY }}
+
+          PREVIOUS_IMAGE=$(docker inspect -f "{{.Image}}" artiqora-backend)
+
+          if [ -z "$PREVIOUS_IMAGE" ]; then
+            echo "Cannot identify the currently running backend image."
+            exit 1
+          fi
+
+          echo "Pulling the new backend image..."
+          docker compose pull backend
+
+          BACKUP=/home/ec2-user/artiqora-backup-$(date +%Y%m%d-%H%M%S).sql
+
+          echo "Creating database backup..."
+          docker compose exec -T postgres pg_dump -U artiqora_user artiqora > "$BACKUP"
+          test -s "$BACKUP"
+          chmod 600 "$BACKUP"
+
+          echo "Applying database migrations..."
+          docker compose run --rm backend npx prisma migrate deploy
+
+          echo "Starting the new backend..."
+          docker compose up -d --no-deps backend
+
+          for i in $(seq 1 24); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null; then
+              echo "Backend deployment successful. Database backup: $BACKUP"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Backend health check failed. Restoring previous application image..."
+          docker tag "$PREVIOUS_IMAGE" "$IMAGE:staging"
+          docker compose up -d --no-deps backend
+
+          for i in $(seq 1 12); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null; then
+              echo "Previous backend image restored successfully."
+              echo "Database backup: $BACKUP"
+              exit 1
+            fi
+            sleep 5
+          done
+
+          echo "Backend rollback health check failed. Manual investigation required."
+          exit 1
+          '"""
+          ]
+
+          with open("ssm-commands.json", "w") as f:
+              json.dump({"commands": commands}, f)
+          PY
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://ssm-commands.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Deployment command: $COMMAND_ID"
+
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || true)
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              echo "Backend deployment successful."
+              exit 0
+            fi
+
+            if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID"
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Timed out waiting for deployment."
+          exit 1
